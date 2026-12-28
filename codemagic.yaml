@@ -1,8 +1,10 @@
 # Codemagic CI: 纯 clang 编译 AMapNoBanner.dylib (arm64, no signing needed)
-# 产物三路可取:
-#  1) 构建日志里 UPLOAD_LINK=... (0x0.st 直链, 30天有效)
-#  2) 构建页 Artifacts 区下载 *_artifacts.zip
-#  3) 构建完成邮件通知 8319265@qq.com
+# 产物取回通道:
+#  1) catbox 直链 (Upload step 日志 CATBOX=...)
+#  2) 构建日志 base64: gzip 单段(step "Export gzip b64") + raw 三段(p1/p2/p3)
+#     日志 API 只给尾部 64KB, 故每段 <64KB 才完整
+#  3) 构建页 Artifacts 区 *_artifacts.zip
+#  4) 构建完成邮件通知 8319265@qq.com
 workflows:
   amap_dylib:
     name: Build AMapNoBanner.dylib
@@ -22,22 +24,24 @@ workflows:
           echo "== sanity check =="
           file AMapNoBanner.dylib
           ls -l AMapNoBanner.dylib
-          nm -gU AMapNoBanner.dylib | head -5
-      - name: Upload dylib for direct download
+      - name: Export gzip b64
+        script: |
+          GZ=$(gzip -c -9 AMapNoBanner.dylib | base64 | tr -d '\n')
+          echo "GZB64_LEN=${#GZ}"
+          echo "GZB64_BEGIN"
+          echo "$GZ"
+          echo "GZB64_END"
+      - name: Export raw b64 p1
+        script: base64 -i AMapNoBanner.dylib | head -c 55000
+      - name: Export raw b64 p2
+        script: base64 -i AMapNoBanner.dylib | tail -c +55001 | head -c 55000
+      - name: Export raw b64 p3
+        script: base64 -i AMapNoBanner.dylib | tail -c +110001
+      - name: Upload catbox
         script: |
           L=$(curl -s -m 90 -F "reqtype=fileupload" -F "fileToUpload=@AMapNoBanner.dylib" https://catbox.moe/user/api.php || true)
           echo "CATBOX=$L"
-          if [ -z "$L" ]; then
-            L=$(curl -s -m 90 -F "reqtype=fileupload" -F "time=72h" -F "fileToUpload=@AMapNoBanner.dylib" https://litterbox.catbox.moe/resources/internals/api.php || true)
-            echo "LITTERBOX=$L"
-          fi
-          if [ -z "$L" ]; then
-            L=$(curl -s -m 60 -F "file=@AMapNoBanner.dylib" https://tmpfiles.org/api/v1/upload || true)
-            echo "TMPFILES=$L"
-          fi
-          echo "UPLOAD_LINK=$L" | tee amapnobanner_link.txt
-          echo "== base64 fallback (decode: base64 -di > AMapNoBanner.dylib) =="
-          base64 -i AMapNoBanner.dylib
+          echo "$L" > amapnobanner_link.txt
     artifacts:
       - AMapNoBanner.dylib
       - amapnobanner_link.txt
