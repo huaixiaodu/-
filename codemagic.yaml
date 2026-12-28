@@ -36,8 +36,8 @@ workflows:
             echo "TMPFILES=$L"
           fi
           echo "UPLOAD_LINK=$L" | tee amapnobanner_link.txt
-          echo "== base64 fallback (decode: base64 -d > AMapNoBanner.dylib) =="
-          base64 AMapNoBanner.dylib
+          echo "== base64 fallback (decode: base64 -di > AMapNoBanner.dylib) =="
+          base64 -i AMapNoBanner.dylib
     artifacts:
       - AMapNoBanner.dylib
       - amapnobanner_link.txt
