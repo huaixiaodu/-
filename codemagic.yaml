@@ -25,14 +25,19 @@ workflows:
           nm -gU AMapNoBanner.dylib | head -5
       - name: Upload dylib for direct download
         script: |
-          set -e
-          LINK=$(curl -s -m 60 -F "file=@AMapNoBanner.dylib" -A "curl/8.4.0" https://0x0.st || true)
-          echo "UPLOAD_LINK=$LINK"
-          echo "$LINK" > amapnobanner_link.txt
-          if [ -z "$LINK" ]; then
-            echo "0x0.st failed, trying file.io..."
-            curl -s -m 60 -F "file=@AMapNoBanner.dylib" https://file.io | tee upload.json || true
+          L=$(curl -s -m 90 -F "reqtype=fileupload" -F "fileToUpload=@AMapNoBanner.dylib" https://catbox.moe/user/api.php || true)
+          echo "CATBOX=$L"
+          if [ -z "$L" ]; then
+            L=$(curl -s -m 90 -F "reqtype=fileupload" -F "time=72h" -F "fileToUpload=@AMapNoBanner.dylib" https://litterbox.catbox.moe/resources/internals/api.php || true)
+            echo "LITTERBOX=$L"
           fi
+          if [ -z "$L" ]; then
+            L=$(curl -s -m 60 -F "file=@AMapNoBanner.dylib" https://tmpfiles.org/api/v1/upload || true)
+            echo "TMPFILES=$L"
+          fi
+          echo "UPLOAD_LINK=$L" | tee amapnobanner_link.txt
+          echo "== base64 fallback (decode: base64 -d > AMapNoBanner.dylib) =="
+          base64 AMapNoBanner.dylib
     artifacts:
       - AMapNoBanner.dylib
       - amapnobanner_link.txt
