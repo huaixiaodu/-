@@ -1,0 +1,24 @@
+# Codemagic CI: 纯 clang 编译 AMapNoBanner.dylib (arm64, no signing needed)
+# 构建产物在构建页 Artifacts 区下载（打包为 *_artifacts.zip，解压即得 dylib）
+workflows:
+  amap_dylib:
+    name: Build AMapNoBanner.dylib
+    instance_type: mac_mini_m2
+    max_build_duration: 15
+    environment:
+      xcode: latest
+    scripts:
+      - name: Compile AMapNoBanner.dylib
+        script: |
+          set -e
+          xcrun --sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc \
+            -miphoneos-version-min=13.0 \
+            -framework UIKit -framework Foundation \
+            -install_name "@rpath/AMapNoBanner.dylib" \
+            AMapNoBanner.m -o AMapNoBanner.dylib
+          echo "== sanity check =="
+          file AMapNoBanner.dylib
+          ls -l AMapNoBanner.dylib
+          nm -gU AMapNoBanner.dylib | head -5
+    artifacts:
+      - AMapNoBanner.dylib

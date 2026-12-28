@@ -1,0 +1,5 @@
+# 逆向工作区：300MB+ 的 IPA/二进制/中间产物一律不进仓库
+work/
+*.dylib
+*.ipa
+.DS_Store
