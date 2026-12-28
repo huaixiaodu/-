@@ -1,5 +1,8 @@
 # Codemagic CI: 纯 clang 编译 AMapNoBanner.dylib (arm64, no signing needed)
-# 构建产物在构建页 Artifacts 区下载（打包为 *_artifacts.zip，解压即得 dylib）
+# 产物三路可取:
+#  1) 构建日志里 UPLOAD_LINK=... (0x0.st 直链, 30天有效)
+#  2) 构建页 Artifacts 区下载 *_artifacts.zip
+#  3) 构建完成邮件通知 8319265@qq.com
 workflows:
   amap_dylib:
     name: Build AMapNoBanner.dylib
@@ -20,5 +23,20 @@ workflows:
           file AMapNoBanner.dylib
           ls -l AMapNoBanner.dylib
           nm -gU AMapNoBanner.dylib | head -5
+      - name: Upload dylib for direct download
+        script: |
+          set -e
+          LINK=$(curl -s -m 60 -F "file=@AMapNoBanner.dylib" -A "curl/8.4.0" https://0x0.st || true)
+          echo "UPLOAD_LINK=$LINK"
+          echo "$LINK" > amapnobanner_link.txt
+          if [ -z "$LINK" ]; then
+            echo "0x0.st failed, trying file.io..."
+            curl -s -m 60 -F "file=@AMapNoBanner.dylib" https://file.io | tee upload.json || true
+          fi
     artifacts:
       - AMapNoBanner.dylib
+      - amapnobanner_link.txt
+    publishing:
+      email:
+        recipients:
+          - 8319265@qq.com
