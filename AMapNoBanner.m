@@ -1,4 +1,4 @@
-//  AMapNoBanner.m  v2
+//  AMapNoBanner.m  v3
 //  高德地图(iOS) 导航顶部转向提示条去除 —— TrollStore + TrollFools(巨魔注入)用
 //
 //  静态分析结论(基于 16.20.0 解密主程序):
@@ -7,11 +7,15 @@
 //     -[WCPBaseWidgetControl isVisibleFromConfig:state:] / showMapWidgetType: / hideMapWidgetType:
 //   · WCPMapWidgetConfig 携带 viewId/viewName/widgetConfigType, 可作目标标识。
 //
+//  v3 变化:
+//   · 启动 3 秒后往剪贴板写"注入成功"回执(输入框粘贴即验证, 不再靠猜)
+//   · 三指判定改为 0.6s 窗口内累计触点, 三指先后落下也能触发
+//   · 落盘改到 app 沙盒 Documents 目录(Filza 可见), tmp 保留一份
+//   · 新增自动采样: 前台每 15s 把顶部视图树+widget日志静默写入
+//     Documents/amapnobanner_auto.txt (不碰剪贴板, 手势没触发也能捞数据)
 //  两段式:
-//   [探针] 导航中"三指同时触屏"或"摇一摇" -> 剪贴板 + tmp/amapnobanner_dump.txt:
-//          1) 屏幕顶部区域 UIView 层级(含文字)  2) widget 显隐调用日志(type/viewName/shouldShow)
-//          把导出内容发回来, 锁定顶部条是 UIView 还是 widget, 拿到 viewName/type。
-//   [隐藏] 把目标填进配置区(UIView 类名关键字 / widget viewName / widgetType), 重编译注入即生效。
+//   [探针] 导航中"三指触屏"或"摇一摇" -> 剪贴板 + Documents/amapnobanner_dump.txt
+//   [隐藏] 探针结果填配置区, 重编译注入即生效
 //
 //  只在 bundle id = com.autonavi.minimap 时生效。
 
@@ -25,6 +29,12 @@
 
 // 探针开关: 拿到目标之前保持 YES; 定稿后可改 NO 省开销
 static const BOOL kProbeMode = YES;
+
+// 启动回执: 开高德 3 秒后往剪贴板写一条加载确认(输入框粘贴即可验证注入)
+static const BOOL kStartupPing = YES;
+
+// 自动采样间隔(秒): 前台每 N 秒静默 dump 到 Documents/amapnobanner_auto.txt, 0=关闭
+static const NSTimeInterval kAutoDumpSeconds = 15.0;
 
 // ---- 隐藏手段 A: UIView 类名关键字(大小写不敏感)。探针发现顶部条是 UIView 时填这里
 static NSString *const kHideViewKeywords[] = {
@@ -64,6 +74,13 @@ static IMP g_origDidMoveWin = NULL;
 static NSTimer *g_scanTimer = nil;
 static CFAbsoluteTime g_lastDump = 0;
 
+// 三指窗口累计: 0.6s 内落下的触点算同一组
+static CFAbsoluteTime g_touchWindowStart = 0;
+static int g_touchBeganCount = 0;
+
+// swizzle 失败计数(启动回执里报告)
+static int g_swizzleMiss = 0;
+
 // widget 调用环形日志
 #define RING_N 96
 static NSInteger g_ringType[RING_N];
@@ -98,9 +115,9 @@ static BOOL NameHas(NSString *name, NSString *const keys[]) {
 }
 
 static BOOL TypeInHideList(NSInteger t) {
-    for (int i = 0; i < 33; i++) {
+    for (int i = 0; ; i++) {
         NSInteger v = kHideWidgetTypes[i];
-        if (v == -12345) return NO;
+        if (v == -12345) return NO;   // 哨兵结尾, 不越界
         if (v == t) return YES;
     }
     return NO;
@@ -173,6 +190,16 @@ static void DumpTree(UIView *v, NSUInteger depth, NSMutableString *out) {
              (int)v.isHidden, (texts.length ? texts : @"-")];
     }
     for (UIView *s in v.subviews) DumpTree(s, depth + 1, out);
+}
+
+static NSString *DocsPath(void) {
+    static NSString *p = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSArray *dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+        p = dirs.firstObject ?: @"";
+    });
+    return p;
 }
 
 #pragma mark - ===== widget 钩子 =====
@@ -293,14 +320,14 @@ static void InstallWidgetHooks(void) {
 
 #pragma mark - ===== 探针导出 =====
 
-static void DoProbeDump(void) {
+static void DumpNow(BOOL toClipboard) {
     if (!kProbeMode) return;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (now - g_lastDump < 2.0) return;
     g_lastDump = now;
 
     NSMutableString *out = [NSMutableString string];
-    [out appendFormat:@"== AMapNoBanner dump v2  %@  v%@ ==\n",
+    [out appendFormat:@"== AMapNoBanner dump v3  %@  v%@ ==\n",
          NSBundle.mainBundle.bundleIdentifier ?: @"?",
          NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] ?: @"?"];
 
@@ -327,25 +354,40 @@ static void DoProbeDump(void) {
         [g_ringLock unlock];
     }
 
-    UIPasteboard.generalPasteboard.string = out;
-    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"amapnobanner_dump.txt"];
-    [out writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
-    NSLog(@"[AMapNoBanner] dump %lu chars -> clipboard + %@",
-          (unsigned long)out.length, path);
+    if (toClipboard) UIPasteboard.generalPasteboard.string = out;
+
+    NSString *docPath = [DocsPath() stringByAppendingPathComponent:@"amapnobanner_dump.txt"];
+    NSString *tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"amapnobanner_dump.txt"];
+    [out writeToFile:docPath atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+    [out writeToFile:tmpPath atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+    NSLog(@"[AMapNoBanner] dump %lu chars -> clip=%d docs=%@",
+          (unsigned long)out.length, (int)toClipboard, docPath);
 }
 
 #pragma mark - ===== 触发与扫描 =====
 
 static void My_MotionEnded(id self, SEL _cmd, UIEventSubtype motion, UIEvent *event) {
     ((void (*)(id, SEL, UIEventSubtype, UIEvent *))g_origMotion)(self, _cmd, motion, event);
-    if (motion == UIEventSubtypeMotionShake) DoProbeDump();
+    if (motion == UIEventSubtypeMotionShake) DumpNow(YES);
 }
 
 static void My_SendEvent(id self, SEL _cmd, UIEvent *event) {
     ((void (*)(id, SEL, UIEvent *))g_origSendEvent)(self, _cmd, event);
-    if (event.type == UIEventTypeTouches && event.allTouches.count >= 3) {
-        for (UITouch *t in event.allTouches) {
-            if (t.phase == UITouchPhaseBegan) { DoProbeDump(); break; }
+    if (event.type != UIEventTypeTouches) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    int began = 0;
+    for (UITouch *t in event.allTouches) {
+        if (t.phase == UITouchPhaseBegan) began++;
+    }
+    if (began > 0) {
+        if (now - g_touchWindowStart > 0.6) {   // 新窗口
+            g_touchWindowStart = now;
+            g_touchBeganCount = 0;
+        }
+        g_touchBeganCount += began;
+        if (g_touchBeganCount >= 3) {           // 0.6s 内累计 3 指落下即触发
+            g_touchBeganCount = 0;
+            DumpNow(YES);
         }
     }
 }
@@ -376,6 +418,7 @@ static void HidePass(UIView *root) {
 static void SwizzleGlobal(Class cls, SEL sel, IMP newImp, IMP *origOut) {
     Method m = class_getInstanceMethod(cls, sel);
     if (!m) {
+        g_swizzleMiss++;
         NSLog(@"[AMapNoBanner] swizzle miss: %@ %@", cls, NSStringFromSelector(sel));
         return;
     }
@@ -408,6 +451,31 @@ __attribute__((constructor)) static void AMapNoBannerEntry(void) {
         }];
         [NSRunLoop.mainRunLoop addTimer:g_scanTimer forMode:NSRunLoopCommonModes];
 
-        NSLog(@"[AMapNoBanner] v2 loaded, probe=%d hooks=%d", (int)kProbeMode, g_hookCount);
+        if (kAutoDumpSeconds > 0) {
+            NSTimer *t2 = [NSTimer timerWithTimeInterval:kAutoDumpSeconds
+                                                  repeats:YES
+                                                    block:^(NSTimer *tt) {
+                if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive) {
+                    DumpNow(NO);   // 只落盘 Documents, 不碰剪贴板
+                }
+            }];
+            [NSRunLoop.mainRunLoop addTimer:t2 forMode:NSRunLoopCommonModes];
+        }
+
+        NSLog(@"[AMapNoBanner] v3 loaded, probe=%d hooks=%d miss=%d",
+              (int)kProbeMode, g_hookCount, g_swizzleMiss);
+
+        // 启动回执: 3 秒后写剪贴板, 输入框粘贴即验证注入
+        if (kStartupPing) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                NSString *ver = NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] ?: @"?";
+                UIPasteboard.generalPasteboard.string =
+                    [NSString stringWithFormat:
+                        @"[AMapNoBanner v3] 注入成功✓ 高德%@ | hooks=%d miss=%d\n"
+                        "进导航后: 三指触屏 或 摇一摇 导出诊断数据",
+                        ver, g_hookCount, g_swizzleMiss];
+            });
+        }
     });
 }
