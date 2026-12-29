@@ -1,4 +1,4 @@
-//  AMapNoBanner.m  v3
+//  AMapNoBanner.m  v4
 //  高德地图(iOS) 导航顶部转向提示条去除 —— TrollStore + TrollFools(巨魔注入)用
 //
 //  静态分析结论(基于 16.20.0 解密主程序):
@@ -427,8 +427,20 @@ static void SwizzleGlobal(Class cls, SEL sel, IMP newImp, IMP *origOut) {
 }
 
 __attribute__((constructor)) static void AMapNoBannerEntry(void) {
-    NSString *bid = NSBundle.mainBundle.bundleIdentifier;
-    if (![bid isEqualToString:@"com.autonavi.minimap"]) return;
+    // 启动诊断: 无论 bundle id 是否匹配, 先落一份 boot 记录到 Documents (Filza 可见)
+    // v3 教训: bundle id 写错(com.autonavi.minimap, 实际是 com.autonavi.amap)导致静默退出
+    NSString *bid = NSBundle.mainBundle.bundleIdentifier ?: @"";
+    BOOL match = [bid containsString:@"autonavi"];
+    NSString *boot = [NSString stringWithFormat:
+        @"AMapNoBanner v4 boot\n"
+        "  time    = %@\n"
+        "  bundleId= %@\n"
+        "  match   = %d\n",
+        [NSDate date], bid, (int)match];
+    NSString *bootPath = [DocsPath() stringByAppendingPathComponent:@"amapnobanner_boot.txt"];
+    [boot writeToFile:bootPath atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+
+    if (!match) return;
 
     g_ringLock = [NSLock new];
 
@@ -462,7 +474,7 @@ __attribute__((constructor)) static void AMapNoBannerEntry(void) {
             [NSRunLoop.mainRunLoop addTimer:t2 forMode:NSRunLoopCommonModes];
         }
 
-        NSLog(@"[AMapNoBanner] v3 loaded, probe=%d hooks=%d miss=%d",
+        NSLog(@"[AMapNoBanner] v4 loaded, probe=%d hooks=%d miss=%d",
               (int)kProbeMode, g_hookCount, g_swizzleMiss);
 
         // 启动回执: 3 秒后写剪贴板, 输入框粘贴即验证注入
@@ -472,9 +484,10 @@ __attribute__((constructor)) static void AMapNoBannerEntry(void) {
                 NSString *ver = NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] ?: @"?";
                 UIPasteboard.generalPasteboard.string =
                     [NSString stringWithFormat:
-                        @"[AMapNoBanner v3] 注入成功✓ 高德%@ | hooks=%d miss=%d\n"
+                        @"[AMapNoBanner v4] 注入成功✓ 高德%@ (%@) | hooks=%d miss=%d\n"
                         "进导航后: 三指触屏 或 摇一摇 导出诊断数据",
-                        ver, g_hookCount, g_swizzleMiss];
+                        ver, NSBundle.mainBundle.bundleIdentifier ?: @"?",
+                        g_hookCount, g_swizzleMiss];
             });
         }
     });
