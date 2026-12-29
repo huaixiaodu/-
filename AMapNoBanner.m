@@ -1,18 +1,20 @@
-//  AMapNoBanner.m  v6
+//  AMapNoBanner.m  v7
 //  高德地图(iOS) 导航顶部转向提示条去除 —— TrollStore + TrollFools(巨魔注入)用
 //
-//  v5 实测定案(2026-12-29 dump):
-//   · hooks=4 全部挂载成功, 但导航中 isVisibleFromConfig:/displayProperty: 零调用
-//     -> widget 显隐链假设证伪, 放弃 B 路径
-//   · 顶部转向条真身 = AJXContainerView frame=(8,0 377x143)
-//     内含 AJXScrollView (8,53 377x90), 是 UIKit 视图树真实节点, hidden 有效
-//   · 隐藏试验生效(trial=1 hits>0), 但宽泛条件误伤全屏/底部容器
+//  v6 实测定稿(2026-12-29): iPhone 屏幕转向条已消除, 无误伤
 //
-//  v6 变化(定稿尝试):
-//   · A 路径自动隐藏, 特征收窄: 类名含 AJX + 窗口坐标 y<160 + 高∈[100,180] + 宽>300
-//     (首页搜索栏高<100 被排除; 全屏/底部容器高>180 被排除)
-//   · 隐藏动作进 ring 日志('H' 行), dump 可见
-//   · 三指双击试验保留(宽泛条件), 用于对照/回退
+//  v7 变化(CarPlay 取证):
+//   · CarPlay 是独立 UIScene, sharedApplication.windows 扫不到它的窗口
+//     -> dump 改为遍历 connectedScenes 所有 UIWindowScene.windows (+原窗口去重)
+//   · hook CPManeuver.instructionVariants / CPNavigationSession.setUpcomingManeuvers:
+//     -> ring 记录 'M' 行, 证明车机转向条数据是否由 iPhone 端发出
+//   · CarPlay 类用 objc_getClass 动态获取, 不链接 CarPlay.framework
+//   · v6 隐藏逻辑原样保留
+//
+//  静态分析结论(基于 16.20.0 解密主程序):
+//   · iPhone 屏幕转向条真身 = AJXContainerView frame=(8,0 377x143)
+//     内含 AJXScrollView (8,53 377x90), 纯 UIKit 节点, hidden 有效
+//   · widget 显隐链(isVisibleFromConfig:/displayProperty:)已证伪放弃
 //
 //  手势:
 //   三指单击 = dump    三指快速双击 = 宽泛隐藏试验(恢复同手势)    摇一摇 = dump
@@ -78,6 +80,8 @@ static IMP g_origMotion     = NULL;
 static IMP g_origSendEvent  = NULL;
 static IMP g_origDidMoveWin = NULL;
 static IMP g_origViewAppear = NULL;
+static IMP g_origInstrVar   = NULL;   // -[CPManeuver instructionVariants]
+static IMP g_origSetUpcoming = NULL;  // -[CPNavigationSession setUpcomingManeuvers:]
 static NSTimer *g_scanTimer = nil;
 static CFAbsoluteTime g_lastDump = 0;
 
@@ -122,6 +126,9 @@ static int g_trialHits = 0;
 
 // 自动采样轮转
 static int g_autoFlip = 0;
+
+// CarPlay 取证计数
+static int g_carPlayHookCount = 0;
 
 #pragma mark - ===== 工具 =====
 
@@ -249,6 +256,40 @@ static NSString *DocsPath(void) {
         p = dirs.firstObject ?: @"";
     });
     return p;
+}
+
+// v7: 枚举全部窗口的根 (含 CarPlay 独立 scene 的窗口, 去重)
+static NSArray<UIWindow *> *AllRootWindows(void) {
+    NSMutableArray *out = [NSMutableArray array];
+    NSMutableSet<UIWindow *> *seen = [NSMutableSet set];
+    for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
+        if (![sc isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *w in ((UIWindowScene *)sc).windows) {
+            if (![seen containsObject:w]) {
+                [seen addObject:w];
+                [out addObject:w];
+            }
+        }
+    }
+    // 兜底: 非 scene 化的遗留路径
+    for (UIWindow *w in UIApplication.sharedApplication.windows) {
+        if (![seen containsObject:w]) {
+            [seen addObject:w];
+            [out addObject:w];
+        }
+    }
+    return out;
+}
+
+// v7: scene 描述 (dump 头 + CarPlay 连接状态)
+static NSString *ScenesDesc(void) {
+    NSMutableString *s = [NSMutableString string];
+    for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
+        [s appendFormat:@"%@(%@)", sc.activationState == UISceneActivationStateForegroundActive ? @"fg"
+             : sc.activationState == UISceneActivationStateBackground ? @"bg" : @"dis",
+         NSStringFromClass(sc.class)];
+    }
+    return s.length ? s : @"(none)";
 }
 
 static void AppendToFile(NSString *path, NSString *text) {
@@ -380,6 +421,65 @@ static void InstallWidgetHooks(void) {
     free(classes);
 }
 
+#pragma mark - ===== CarPlay 取证钩子 (v7) =====
+
+// -[CPManeuver instructionVariants] : 车机转向条文本的直接来源
+static id My_InstructionVariants(id self, SEL _cmd) {
+    id r = g_origInstrVar
+        ? ((id (*)(id, SEL))g_origInstrVar)(self, _cmd)
+        : nil;
+    if ([r isKindOfClass:[NSArray class]] && [(NSArray *)r count] > 0) {
+        id first = [(NSArray *)r firstObject];
+        if ([first isKindOfClass:[NSString class]]) {
+            RingPush('M', 0, NO, NO, [(NSString *)first UTF8String] ?: "");
+        }
+    }
+    return r;
+}
+
+// -[CPNavigationSession setUpcomingManeuvers:] : 高德往车机提交转向序列的入口
+static void My_SetUpcoming(id self, SEL _cmd, id arr) {
+    ((void (*)(id, SEL, id))g_origSetUpcoming)(self, _cmd, arr);
+    if ([arr isKindOfClass:[NSArray class]]) {
+        NSString *first = nil;
+        id m0 = [(NSArray *)arr firstObject];
+        if ([m0 respondsToSelector:@selector(instructionVariants)]) {
+            id iv = ((id (*)(id, SEL))objc_msgSend)(m0, @selector(instructionVariants));
+            if ([iv isKindOfClass:[NSArray class]]) first = [iv firstObject];
+        }
+        const char *nm = [first isKindOfClass:[NSString class]]
+            ? [(NSString *)first UTF8String] : "";
+        RingPush('M', (NSInteger)[(NSArray *)arr count], NO, NO, nm);
+        NSLog(@"[AMapNoBanner] setUpcomingManeuvers n=%lu first=%@",
+              (unsigned long)[(NSArray *)arr count], first);
+    }
+}
+
+// CarPlay 框架不显式链接, 全部动态取类; 没有就静默跳过
+static void InstallCarPlayHooks(void) {
+    Class clsM = objc_getClass("CPManeuver");
+    Class clsS = objc_getClass("CPNavigationSession");
+    if (clsM) {
+        Method m = class_getInstanceMethod(clsM, @selector(instructionVariants));
+        if (m) {
+            g_origInstrVar = method_getImplementation(m);
+            method_setImplementation(m, (IMP)My_InstructionVariants);
+            g_carPlayHookCount++;
+            NSLog(@"[AMapNoBanner] hooked CPManeuver.instructionVariants");
+        }
+    }
+    if (clsS) {
+        Method m = class_getInstanceMethod(clsS, @selector(setUpcomingManeuvers:));
+        if (m) {
+            g_origSetUpcoming = method_getImplementation(m);
+            method_setImplementation(m, (IMP)My_SetUpcoming);
+            g_carPlayHookCount++;
+            NSLog(@"[AMapNoBanner] hooked CPNavigationSession.setUpcomingManeuvers:");
+        }
+    }
+    NSLog(@"[AMapNoBanner] carplay hooks=%d", g_carPlayHookCount);
+}
+
 #pragma mark - ===== 隐藏试验 =====
 
 // 递归: hide=YES 把符合条件的 AJX 容器藏掉; NO 恢复被标记的
@@ -414,7 +514,7 @@ static void TrialToggle(void) {
     g_trialHits = 0;
     NSMutableString *log = [NSMutableString stringWithFormat:
         @"[%@] %@\n", [NSDate date], hide ? @"HIDE trial" : @"RESTORE trial"];
-    for (UIWindow *w in UIApplication.sharedApplication.windows) {
+    for (UIWindow *w in AllRootWindows()) {
         TrialPass(w, hide, log);
     }
     g_trialState = hide ? 1 : 0;
@@ -441,16 +541,18 @@ static void DumpNow(BOOL toClipboard, BOOL isAuto) {
     g_lastDump = now;
 
     NSMutableString *out = [NSMutableString string];
-    [out appendFormat:@"== AMapNoBanner dump v6 %@  %@ ==\n",
+    [out appendFormat:@"== AMapNoBanner dump v7 %@  %@ ==\n",
          isAuto ? @"AUTO" : @"MANUAL", [NSDate date]];
     [out appendFormat:@"bundleId=%@  ver=%@\n",
          NSBundle.mainBundle.bundleIdentifier ?: @"?",
          NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] ?: @"?"];
-    [out appendFormat:@"hooks=%d  ringCount=%d  trial=%d  swizzleMiss=%d\n",
-         g_hookCount, g_ringCount, g_trialState, g_swizzleMiss];
+    [out appendFormat:@"hooks=%d  carplay=%d  ringCount=%d  trial=%d  swizzleMiss=%d\n",
+         g_hookCount, g_carPlayHookCount, g_ringCount, g_trialState, g_swizzleMiss];
+    [out appendFormat:@"scenes=%@\n", ScenesDesc()];
 
-    for (UIWindow *w in UIApplication.sharedApplication.windows) {
-        [out appendFormat:@"-- window %@ --\n", NSStringFromClass(w.class)];
+    for (UIWindow *w in AllRootWindows()) {
+        [out appendFormat:@"-- window %@ scene=%@ --\n",
+             NSStringFromClass(w.class), NSStringFromClass(w.windowScene.class) ?: @"?"];
         DumpTree(w, 0, 0, out);
     }
 
@@ -482,6 +584,10 @@ static void DumpNow(BOOL toClipboard, BOOL isAuto) {
                 case 'H':
                     [out appendFormat:@"HIDE  t=%-7.1f %@\n", dt,
                          [NSString stringWithUTF8String:g_ringName[idx]] ?: @"?"];
+                    break;
+                case 'M':
+                    [out appendFormat:@"MANV t=%-7.1f n=%-3ld %s\n", dt,
+                         (long)g_ringType[idx], g_ringName[idx]];
                     break;
             }
         }
@@ -584,7 +690,7 @@ __attribute__((constructor)) static void AMapNoBannerEntry(void) {
     NSString *bid = NSBundle.mainBundle.bundleIdentifier ?: @"";
     BOOL match = [bid containsString:@"autonavi"];
     NSString *boot = [NSString stringWithFormat:
-        @"AMapNoBanner v6 boot\n"
+        @"AMapNoBanner v7 boot\n"
         "  time    = %@\n"
         "  bundleId= %@\n"
         "  match   = %d\n",
@@ -607,18 +713,20 @@ __attribute__((constructor)) static void AMapNoBannerEntry(void) {
                       (IMP)My_ViewDidAppear, &g_origViewAppear);
 
         InstallWidgetHooks();
+        InstallCarPlayHooks();
 
         // hook 类名清单落盘 (hooks=0 时此文件内容为 none, 一眼定位)
         NSString *hooksPath = [DocsPath() stringByAppendingPathComponent:@"amapnobanner_hooks.txt"];
-        [[NSString stringWithFormat:@"AMapNoBanner v6 hooks=%d\n%@\n",
-              g_hookCount, g_hookNames ?: @"(none)"]
+        [[NSString stringWithFormat:@"AMapNoBanner v7 hooks=%d carplay=%d\n%@\n",
+              g_hookCount, g_carPlayHookCount, g_hookNames ?: @"(none)"]
              writeToFile:hooksPath atomically:YES encoding:NSUTF8StringEncoding error:NULL];
 
         g_scanTimer = [NSTimer timerWithTimeInterval:kScanSeconds
                                               repeats:YES
                                                 block:^(NSTimer *t) {
             if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive) {
-                for (UIWindow *w in UIApplication.sharedApplication.windows) HidePass(w);
+                // v7: 连 CarPlay scene 的窗口一起扫, 车机同款转向条容器若在 iPhone 端渲染即被隐藏
+                for (UIWindow *w in AllRootWindows()) HidePass(w);
             }
         }];
         [NSRunLoop.mainRunLoop addTimer:g_scanTimer forMode:NSRunLoopCommonModes];
@@ -634,8 +742,8 @@ __attribute__((constructor)) static void AMapNoBannerEntry(void) {
             [NSRunLoop.mainRunLoop addTimer:t2 forMode:NSRunLoopCommonModes];
         }
 
-        NSLog(@"[AMapNoBanner] v6 loaded, probe=%d hooks=%d miss=%d",
-              (int)kProbeMode, g_hookCount, g_swizzleMiss);
+        NSLog(@"[AMapNoBanner] v7 loaded, probe=%d hooks=%d carplay=%d miss=%d",
+              (int)kProbeMode, g_hookCount, g_carPlayHookCount, g_swizzleMiss);
 
         // 启动回执: 3 秒后写剪贴板, 输入框粘贴即验证注入
         if (kStartupPing) {
@@ -644,11 +752,11 @@ __attribute__((constructor)) static void AMapNoBannerEntry(void) {
                 NSString *ver = NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] ?: @"?";
                 UIPasteboard.generalPasteboard.string =
                     [NSString stringWithFormat:
-                        @"[AMapNoBanner v6] 注入成功✓ 高德%@ (%@) | hooks=%d miss=%d\n"
-                        "v6=自动隐藏顶部条(去导航看效果)\n"
+                        @"[AMapNoBanner v7] 注入成功✓ 高德%@ (%@) | hooks=%d carplay=%d\n"
+                        "连车机后: 导航中三指单击发回 dump\n"
                         "三指单击=采集  三指双击=宽泛试验  摇一摇=采集",
                         ver, NSBundle.mainBundle.bundleIdentifier ?: @"?",
-                        g_hookCount, g_swizzleMiss];
+                        g_hookCount, g_carPlayHookCount];
             });
         }
     });
