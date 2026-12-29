@@ -545,7 +545,7 @@ static void My_DidMoveToWindow(id self, SEL _cmd) {
 // 页面切换记录: 证明 dump/采样发生时处于哪个页面
 static void My_ViewDidAppear(id self, SEL _cmd, BOOL animated) {
     ((void (*)(id, SEL, BOOL))g_origViewAppear)(self, _cmd, animated);
-    RingPush('V', 0, NO, NO, [NSStringFromClass(self.class) UTF8String]);
+    RingPush('V', 0, NO, NO, [NSStringFromClass(object_getClass(self)) UTF8String]);
 }
 
 static void HidePass(UIView *root) {
