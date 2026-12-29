@@ -1,26 +1,21 @@
-//  AMapNoBanner.m  v5
+//  AMapNoBanner.m  v6
 //  高德地图(iOS) 导航顶部转向提示条去除 —— TrollStore + TrollFools(巨魔注入)用
 //
-//  v5 变化(针对"widget 日志为空"取证):
-//   · dump 头带 hooks=N / ringCount=N / trial 状态 (hooks=0 一眼定位没挂上)
-//   · 自动采样轮转两份文件 auto0/auto1 (v4 bug: auto 与手动同文件互相覆盖)
-//   · 视图树每个记录视图附所属 UIViewController 类名
-//   · AJX 系容器子树强制展开 4 层 (v4 只 dump 了容器本身, 内部结构未知)
-//   · 新增隐藏试验: 三指快速双击 -> 把宽>=200 高>=60 的 AJX 容器 hidden=YES
-//     (associated object 标记, 再双击恢复; 剪贴板回执操作结果)
-//   · hook UIViewController viewDidAppear: 记录页面切换 (证明是否进了导航页)
-//   · ring buffer 96 -> 512 条, 每条带时间戳(相对 dump 时刻, 负=多久前)
-//   · hook 类名列表落盘 Documents/amapnobanner_hooks.txt
+//  v5 实测定案(2026-12-29 dump):
+//   · hooks=4 全部挂载成功, 但导航中 isVisibleFromConfig:/displayProperty: 零调用
+//     -> widget 显隐链假设证伪, 放弃 B 路径
+//   · 顶部转向条真身 = AJXContainerView frame=(8,0 377x143)
+//     内含 AJXScrollView (8,53 377x90), 是 UIKit 视图树真实节点, hidden 有效
+//   · 隐藏试验生效(trial=1 hits>0), 但宽泛条件误伤全屏/底部容器
 //
-//  静态分析结论(基于 16.20.0 解密主程序):
-//   · 顶部转向条由 Horus/vmap 引擎渲染(非 UIView), 走 WCP widget 显隐链:
-//     -[WCPNaviBaseModel displayPropertyWithWidgetType:shouldShow:]
-//     -[WCPBaseWidgetControl/WCPModel isVisibleFromConfig:state:]
-//     (scan_sel.py 实测: 两 selector 均为实例方法, 分布于以上 4 类)
+//  v6 变化(定稿尝试):
+//   · A 路径自动隐藏, 特征收窄: 类名含 AJX + 窗口坐标 y<160 + 高∈[100,180] + 宽>300
+//     (首页搜索栏高<100 被排除; 全屏/底部容器高>180 被排除)
+//   · 隐藏动作进 ring 日志('H' 行), dump 可见
+//   · 三指双击试验保留(宽泛条件), 用于对照/回退
 //
 //  手势:
-//   三指单击 = dump(剪贴板+Documents)   三指快速双击 = 隐藏/恢复试验
-//   摇一摇   = dump
+//   三指单击 = dump    三指快速双击 = 宽泛隐藏试验(恢复同手势)    摇一摇 = dump
 //
 //  bundle id 匹配: containsString:@"autonavi" (实测 com.autonavi.amap)
 
@@ -41,9 +36,10 @@ static const BOOL kStartupPing = YES;
 // 自动采样间隔(秒): 前台每 N 秒静默 dump 到 Documents/amapnobanner_auto{0,1}.txt, 0=关闭
 static const NSTimeInterval kAutoDumpSeconds = 15.0;
 
-// ---- 隐藏手段 A: UIView 类名关键字(大小写不敏感)。探针发现顶部条是 UIView 时填这里
+// ---- 隐藏手段 A: UIView 类名关键字(大小写不敏感) + 顶部区几何特征
+// v6 定稿: 转向条容器 = AJXContainerView, 几何特征 y<160 高∈[100,180] 宽>300
 static NSString *const kHideViewKeywords[] = {
-    // @"真实类名片段",
+    @"AJX",
     nil
 };
 
@@ -184,6 +180,20 @@ static BOOL IsTopBarLike(UIView *v) {
     CGRect f = [v convertRect:v.bounds toView:w];
     if (f.size.width < 40 || f.size.height <= 1) return NO;
     return f.origin.y <= kMaxTopY && f.size.height <= kMaxTopH;
+}
+
+// v6 隐藏判定: 转向条容器专属特征
+// 类名含关键字 + 顶部区 y<160 + 高∈[100,180] + 宽>300
+// 排除: 首页搜索栏(h<100) / 全屏容器(h=852) / 底部面板(y>160) / 小工具(w<300)
+static BOOL IsTargetBar(UIView *v) {
+    if (!NameHas(NSStringFromClass(v.class), kHideViewKeywords)) return NO;
+    UIWindow *w = v.window;
+    if (!w) return NO;
+    CGRect f = [v convertRect:v.bounds toView:w];
+    if (f.origin.y >= kMaxTopY) return NO;
+    if (f.size.height < 100 || f.size.height > kMaxTopH) return NO;
+    if (f.size.width <= 300) return NO;
+    return YES;
 }
 
 // 沿 responder 链上溯找所属 UIViewController
@@ -431,7 +441,7 @@ static void DumpNow(BOOL toClipboard, BOOL isAuto) {
     g_lastDump = now;
 
     NSMutableString *out = [NSMutableString string];
-    [out appendFormat:@"== AMapNoBanner dump v5 %@  %@ ==\n",
+    [out appendFormat:@"== AMapNoBanner dump v6 %@  %@ ==\n",
          isAuto ? @"AUTO" : @"MANUAL", [NSDate date]];
     [out appendFormat:@"bundleId=%@  ver=%@\n",
          NSBundle.mainBundle.bundleIdentifier ?: @"?",
@@ -468,6 +478,10 @@ static void DumpNow(BOOL toClipboard, BOOL isAuto) {
                 case 't':
                     [out appendFormat:@"TRIAL t=%-6.1f %@ hits>0=%d\n", dt,
                          g_ringShow[idx] ? @"hide" : @"restore", (int)g_ringHidden[idx]];
+                    break;
+                case 'H':
+                    [out appendFormat:@"HIDE  t=%-7.1f %@\n", dt,
+                         [NSString stringWithUTF8String:g_ringName[idx]] ?: @"?"];
                     break;
             }
         }
@@ -531,14 +545,10 @@ static void My_SendEvent(id self, SEL _cmd, UIEvent *event) {
 static void My_DidMoveToWindow(id self, SEL _cmd) {
     ((void (*)(id, SEL))g_origDidMoveWin)(self, _cmd);
     // 注意: 子类若重写 didMoveToWindow 则走不到这里, 兜底靠周期扫描
+    // v6: 此时尚未布局(frame 可能全 0), 只记 ring, 实际隐藏交给 HidePass
     UIView *v = (UIView *)self;
-    if (NameHas(NSStringFromClass(v.class), kHideViewKeywords)) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (IsTopBarLike(v) && !v.isHidden) {
-                v.hidden = YES;
-                NSLog(@"[AMapNoBanner] hid %@ (didMoveToWindow)", NSStringFromClass(v.class));
-            }
-        });
+    if (NameHas(NSStringFromClass(v.class), kHideViewKeywords) && !v.isHidden) {
+        RingPush('H', 0, NO, NO, "seen-didMove");
     }
 }
 
@@ -549,10 +559,10 @@ static void My_ViewDidAppear(id self, SEL _cmd, BOOL animated) {
 }
 
 static void HidePass(UIView *root) {
-    NSString *cls = NSStringFromClass(root.class);
-    if (NameHas(cls, kHideViewKeywords) && IsTopBarLike(root) && !root.isHidden) {
+    if (!root.isHidden && IsTargetBar(root)) {
         root.hidden = YES;
-        NSLog(@"[AMapNoBanner] hid %@", cls);
+        RingPush('H', 0, NO, NO, [NSStringFromClass(root.class) UTF8String]);
+        NSLog(@"[AMapNoBanner] hid %@", NSStringFromClass(root.class));
     }
     for (UIView *s in root.subviews) HidePass(s);
 }
@@ -574,7 +584,7 @@ __attribute__((constructor)) static void AMapNoBannerEntry(void) {
     NSString *bid = NSBundle.mainBundle.bundleIdentifier ?: @"";
     BOOL match = [bid containsString:@"autonavi"];
     NSString *boot = [NSString stringWithFormat:
-        @"AMapNoBanner v5 boot\n"
+        @"AMapNoBanner v6 boot\n"
         "  time    = %@\n"
         "  bundleId= %@\n"
         "  match   = %d\n",
@@ -600,7 +610,7 @@ __attribute__((constructor)) static void AMapNoBannerEntry(void) {
 
         // hook 类名清单落盘 (hooks=0 时此文件内容为 none, 一眼定位)
         NSString *hooksPath = [DocsPath() stringByAppendingPathComponent:@"amapnobanner_hooks.txt"];
-        [[NSString stringWithFormat:@"AMapNoBanner v5 hooks=%d\n%@\n",
+        [[NSString stringWithFormat:@"AMapNoBanner v6 hooks=%d\n%@\n",
               g_hookCount, g_hookNames ?: @"(none)"]
              writeToFile:hooksPath atomically:YES encoding:NSUTF8StringEncoding error:NULL];
 
@@ -624,7 +634,7 @@ __attribute__((constructor)) static void AMapNoBannerEntry(void) {
             [NSRunLoop.mainRunLoop addTimer:t2 forMode:NSRunLoopCommonModes];
         }
 
-        NSLog(@"[AMapNoBanner] v5 loaded, probe=%d hooks=%d miss=%d",
+        NSLog(@"[AMapNoBanner] v6 loaded, probe=%d hooks=%d miss=%d",
               (int)kProbeMode, g_hookCount, g_swizzleMiss);
 
         // 启动回执: 3 秒后写剪贴板, 输入框粘贴即验证注入
@@ -634,9 +644,9 @@ __attribute__((constructor)) static void AMapNoBannerEntry(void) {
                 NSString *ver = NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] ?: @"?";
                 UIPasteboard.generalPasteboard.string =
                     [NSString stringWithFormat:
-                        @"[AMapNoBanner v5] 注入成功✓ 高德%@ (%@) | hooks=%d miss=%d\n"
-                        "三指单击=采集  三指双击=隐藏试验  摇一摇=采集\n"
-                        "导航中三指单击后, 剪贴板内容直接发回来",
+                        @"[AMapNoBanner v6] 注入成功✓ 高德%@ (%@) | hooks=%d miss=%d\n"
+                        "v6=自动隐藏顶部条(去导航看效果)\n"
+                        "三指单击=采集  三指双击=宽泛试验  摇一摇=采集",
                         ver, NSBundle.mainBundle.bundleIdentifier ?: @"?",
                         g_hookCount, g_swizzleMiss];
             });
