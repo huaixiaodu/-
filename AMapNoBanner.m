@@ -1,23 +1,28 @@
-//  AMapNoBanner.m  v4
+//  AMapNoBanner.m  v5
 //  高德地图(iOS) 导航顶部转向提示条去除 —— TrollStore + TrollFools(巨魔注入)用
 //
+//  v5 变化(针对"widget 日志为空"取证):
+//   · dump 头带 hooks=N / ringCount=N / trial 状态 (hooks=0 一眼定位没挂上)
+//   · 自动采样轮转两份文件 auto0/auto1 (v4 bug: auto 与手动同文件互相覆盖)
+//   · 视图树每个记录视图附所属 UIViewController 类名
+//   · AJX 系容器子树强制展开 4 层 (v4 只 dump 了容器本身, 内部结构未知)
+//   · 新增隐藏试验: 三指快速双击 -> 把宽>=200 高>=60 的 AJX 容器 hidden=YES
+//     (associated object 标记, 再双击恢复; 剪贴板回执操作结果)
+//   · hook UIViewController viewDidAppear: 记录页面切换 (证明是否进了导航页)
+//   · ring buffer 96 -> 512 条, 每条带时间戳(相对 dump 时刻, 负=多久前)
+//   · hook 类名列表落盘 Documents/amapnobanner_hooks.txt
+//
 //  静态分析结论(基于 16.20.0 解密主程序):
-//   · 顶部转向条大概率由 Horus/vmap 引擎渲染(非 UIView), 走 WCP widget 显隐链:
-//     -[state displayPropertyWithWidgetType:shouldShow:] -> WCPNaviWidgetDisplayProperty.isHidden
-//     -[WCPBaseWidgetControl isVisibleFromConfig:state:] / showMapWidgetType: / hideMapWidgetType:
-//   · WCPMapWidgetConfig 携带 viewId/viewName/widgetConfigType, 可作目标标识。
+//   · 顶部转向条由 Horus/vmap 引擎渲染(非 UIView), 走 WCP widget 显隐链:
+//     -[WCPNaviBaseModel displayPropertyWithWidgetType:shouldShow:]
+//     -[WCPBaseWidgetControl/WCPModel isVisibleFromConfig:state:]
+//     (scan_sel.py 实测: 两 selector 均为实例方法, 分布于以上 4 类)
 //
-//  v3 变化:
-//   · 启动 3 秒后往剪贴板写"注入成功"回执(输入框粘贴即验证, 不再靠猜)
-//   · 三指判定改为 0.6s 窗口内累计触点, 三指先后落下也能触发
-//   · 落盘改到 app 沙盒 Documents 目录(Filza 可见), tmp 保留一份
-//   · 新增自动采样: 前台每 15s 把顶部视图树+widget日志静默写入
-//     Documents/amapnobanner_auto.txt (不碰剪贴板, 手势没触发也能捞数据)
-//  两段式:
-//   [探针] 导航中"三指触屏"或"摇一摇" -> 剪贴板 + Documents/amapnobanner_dump.txt
-//   [隐藏] 探针结果填配置区, 重编译注入即生效
+//  手势:
+//   三指单击 = dump(剪贴板+Documents)   三指快速双击 = 隐藏/恢复试验
+//   摇一摇   = dump
 //
-//  只在 bundle id = com.autonavi.minimap 时生效。
+//  bundle id 匹配: containsString:@"autonavi" (实测 com.autonavi.amap)
 
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -30,10 +35,10 @@
 // 探针开关: 拿到目标之前保持 YES; 定稿后可改 NO 省开销
 static const BOOL kProbeMode = YES;
 
-// 启动回执: 开高德 3 秒后往剪贴板写一条加载确认(输入框粘贴即可验证注入)
+// 启动回执: 开高德 3 秒后往剪贴板写一条加载确认(输入框粘贴即验证注入)
 static const BOOL kStartupPing = YES;
 
-// 自动采样间隔(秒): 前台每 N 秒静默 dump 到 Documents/amapnobanner_auto.txt, 0=关闭
+// 自动采样间隔(秒): 前台每 N 秒静默 dump 到 Documents/amapnobanner_auto{0,1}.txt, 0=关闭
 static const NSTimeInterval kAutoDumpSeconds = 15.0;
 
 // ---- 隐藏手段 A: UIView 类名关键字(大小写不敏感)。探针发现顶部条是 UIView 时填这里
@@ -60,17 +65,23 @@ static const CGFloat kMaxTopH = 180.0;
 static const NSTimeInterval kScanSeconds = 0.3;
 
 // 探针关键字: 类名命中(大小写不敏感)即导出, 不受区域限制
+// v5: 加 AJX —— 抓引擎容器体系, 子树强制展开
 static NSString *const kProbeKeywords[] = {
     @"navi", @"banner", @"turn", @"guide", @"maneuver",
     @"route", @"remind", @"roadboard", @"tip", @"cross", @"lane",
+    @"AJX",
     nil
 };
+
+// 隐藏试验的目标类名片段
+static NSString *const kTrialKeyword = @"AJX";
 
 #pragma mark - ===== 内部状态 =====
 
 static IMP g_origMotion     = NULL;
 static IMP g_origSendEvent  = NULL;
 static IMP g_origDidMoveWin = NULL;
+static IMP g_origViewAppear = NULL;
 static NSTimer *g_scanTimer = nil;
 static CFAbsoluteTime g_lastDump = 0;
 
@@ -78,15 +89,20 @@ static CFAbsoluteTime g_lastDump = 0;
 static CFAbsoluteTime g_touchWindowStart = 0;
 static int g_touchBeganCount = 0;
 
+// 三指双击判定: 上一次三指触发时刻
+static CFAbsoluteTime g_lastTriple = 0;
+static const NSTimeInterval kDoubleTapGap = 1.2;   // 两次三指间隔小于此 = 双击
+
 // swizzle 失败计数(启动回执里报告)
 static int g_swizzleMiss = 0;
 
-// widget 调用环形日志
-#define RING_N 96
+// widget 调用环形日志 (v5: 512 条 + 时间戳)
+#define RING_N 512
+static CFAbsoluteTime g_ringTime[RING_N];
 static NSInteger g_ringType[RING_N];
 static BOOL g_ringShow[RING_N];
 static BOOL g_ringHidden[RING_N];
-static char g_ringKind[RING_N];   // 'v'=isVisible 'd'=displayProperty
+static char g_ringKind[RING_N];   // 'v'=isVisible 'd'=displayProperty 'V'=ViewDidAppear 't'=trial
 static char g_ringName[RING_N][64];
 static int g_ringHead = 0;
 static int g_ringCount = 0;
@@ -101,6 +117,15 @@ typedef struct {
 } HookEntry;
 static HookEntry g_hooks[MAX_HOOKS];
 static int g_hookCount = 0;
+static NSMutableString *g_hookNames = nil;   // v5: 落盘用
+
+// 隐藏试验状态
+static char kTrialKey;
+static int g_trialState = 0;   // 0=正常 1=已隐藏
+static int g_trialHits = 0;
+
+// 自动采样轮转
+static int g_autoFlip = 0;
 
 #pragma mark - ===== 工具 =====
 
@@ -138,6 +163,7 @@ static void RingPush(char kind, NSInteger type, BOOL show, BOOL hidden, const ch
     [g_ringLock lock];
     int idx = g_ringHead;
     g_ringKind[idx] = kind;
+    g_ringTime[idx] = CFAbsoluteTimeGetCurrent();
     g_ringType[idx] = type;
     g_ringShow[idx] = show;
     g_ringHidden[idx] = hidden;
@@ -160,6 +186,16 @@ static BOOL IsTopBarLike(UIView *v) {
     return f.origin.y <= kMaxTopY && f.size.height <= kMaxTopH;
 }
 
+// 沿 responder 链上溯找所属 UIViewController
+static NSString *OwnerVCName(UIView *v) {
+    UIResponder *r = v.nextResponder;
+    while (r) {
+        if ([r isKindOfClass:UIViewController.class]) return NSStringFromClass(r.class);
+        r = r.nextResponder;
+    }
+    return nil;
+}
+
 static void CollectText(UIView *v, NSMutableString *out, int depth) {
     if (depth > 6 || out.length > 160) return;
     if ([v isKindOfClass:[UILabel class]]) {
@@ -175,21 +211,24 @@ static void CollectText(UIView *v, NSMutableString *out, int depth) {
     for (UIView *s in v.subviews) CollectText(s, out, depth + 1);
 }
 
-static void DumpTree(UIView *v, NSUInteger depth, NSMutableString *out) {
-    if (depth > 16 || out.length > 240 * 1024) return;
+// forceDepth > 0: 该视图无论类名一律记录, 子树继续递减
+// record 的视图: 子树强制展开 4 层(v5: AJX 容器内部结构必抓)
+static void DumpTree(UIView *v, NSUInteger depth, int forceDepth, NSMutableString *out) {
+    if (depth > 20 || out.length > 300 * 1024) return;
     NSString *cls = NSStringFromClass(v.class);
-    BOOL record = NameHas(cls, kProbeKeywords) || IsTopBarLike(v);
+    BOOL record = (forceDepth > 0) || NameHas(cls, kProbeKeywords) || IsTopBarLike(v);
     if (record) {
         CGRect f = v.window ? [v convertRect:v.bounds toView:v.window] : v.frame;
         NSMutableString *texts = [NSMutableString string];
         CollectText(v, texts, 0);
         if (texts.length > 2) [texts deleteCharactersInRange:NSMakeRange(texts.length - 3, 3)];
-        [out appendFormat:@"VIEW d=%-2lu %-44s frame=(%.0f,%.0f %.0fx%.0f) hidden=%d text=%@\n",
+        [out appendFormat:@"VIEW d=%-2lu %-40s frame=(%.0f,%.0f %.0fx%.0f) hidden=%d vc=%@ text=%@\n",
              (unsigned long)depth, [cls UTF8String],
              f.origin.x, f.origin.y, f.size.width, f.size.height,
-             (int)v.isHidden, (texts.length ? texts : @"-")];
+             (int)v.isHidden, OwnerVCName(v) ?: @"-", (texts.length ? texts : @"-")];
     }
-    for (UIView *s in v.subviews) DumpTree(s, depth + 1, out);
+    int childForce = (forceDepth > 0) ? forceDepth - 1 : (record ? 4 : 0);
+    for (UIView *s in v.subviews) DumpTree(s, depth + 1, childForce, out);
 }
 
 static NSString *DocsPath(void) {
@@ -200,6 +239,17 @@ static NSString *DocsPath(void) {
         p = dirs.firstObject ?: @"";
     });
     return p;
+}
+
+static void AppendToFile(NSString *path, NSString *text) {
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+    if (fh) {
+        [fh seekToEndOfFile];
+        [fh writeData:[text dataUsingEncoding:NSUTF8StringEncoding]];
+        [fh closeFile];
+    } else {
+        [text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+    }
 }
 
 #pragma mark - ===== widget 钩子 =====
@@ -263,6 +313,7 @@ static id My_DisplayProperty(id self, SEL _cmd, NSInteger type, BOOL shouldShow)
 }
 
 static void InstallWidgetHooks(void) {
+    g_hookNames = [NSMutableString string];
     unsigned int count = 0;
     Class *classes = objc_copyClassList(&count);
     if (!classes) return;
@@ -312,43 +363,112 @@ static void InstallWidgetHooks(void) {
         }
         if (e->origVisible || e->origDisplay) {
             NSLog(@"[AMapNoBanner] hooked %@", NSStringFromClass(c));
+            [g_hookNames appendFormat:@"%@ ", NSStringFromClass(c)];
             g_hookCount++;
         }
     }
     free(classes);
 }
 
+#pragma mark - ===== 隐藏试验 =====
+
+// 递归: hide=YES 把符合条件的 AJX 容器藏掉; NO 恢复被标记的
+static void TrialPass(UIView *v, BOOL hide, NSMutableString *log) {
+    if (hide) {
+        NSString *cls = NSStringFromClass(v.class);
+        UIWindow *w = v.window;
+        if (w && NameHas(cls, (NSString *const[]){kTrialKeyword, nil}) &&
+            !v.isHidden) {
+            CGRect f = [v convertRect:v.bounds toView:w];
+            if (f.size.width >= 200 && f.size.height >= 60) {
+                objc_setAssociatedObject(v, &kTrialKey, @YES, OBJC_ASSOCIATION_RETAIN);
+                v.hidden = YES;
+                g_trialHits++;
+                [log appendFormat:@"HID  d#%d  %-36s frame=(%.0f,%.0f %.0fx%.0f)\n",
+                     g_trialHits, [cls UTF8String],
+                     f.origin.x, f.origin.y, f.size.width, f.size.height];
+            }
+        }
+    } else {
+        if ([objc_getAssociatedObject(v, &kTrialKey) isEqual:@YES]) {
+            v.hidden = NO;
+            objc_setAssociatedObject(v, &kTrialKey, nil, OBJC_ASSOCIATION_RETAIN);
+            [log appendFormat:@"SHOW %-36s\n", [NSStringFromClass(v.class) UTF8String]];
+        }
+    }
+    for (UIView *s in v.subviews) TrialPass(s, hide, log);
+}
+
+static void TrialToggle(void) {
+    BOOL hide = (g_trialState == 0);
+    g_trialHits = 0;
+    NSMutableString *log = [NSMutableString stringWithFormat:
+        @"[%@] %@\n", [NSDate date], hide ? @"HIDE trial" : @"RESTORE trial"];
+    for (UIWindow *w in UIApplication.sharedApplication.windows) {
+        TrialPass(w, hide, log);
+    }
+    g_trialState = hide ? 1 : 0;
+    [log appendFormat:@"state=%d hits=%d\n", g_trialState, g_trialHits];
+    RingPush('t', 0, hide, g_trialHits > 0, hide ? "trial-hide" : "trial-restore");
+
+    // 剪贴板回执: 粘贴即知操作结果
+    UIPasteboard.generalPasteboard.string =
+        [NSString stringWithFormat:@"[AMapNoBanner] %@ %d 个 AJX 容器\n%@",
+            hide ? @"已隐藏" : @"已恢复", g_trialHits, log];
+
+    NSString *p = [DocsPath() stringByAppendingPathComponent:@"amapnobanner_trial.txt"];
+    AppendToFile(p, [log stringByAppendingString:@"\n"]);
+    NSLog(@"[AMapNoBanner] trial %@ hits=%d", hide ? @"hide" : @"restore", g_trialHits);
+}
+
 #pragma mark - ===== 探针导出 =====
 
-static void DumpNow(BOOL toClipboard) {
+// v5: isAuto 区分文件名(auto0/auto1 轮转), 手动写 amapnobanner_dump.txt
+static void DumpNow(BOOL toClipboard, BOOL isAuto) {
     if (!kProbeMode) return;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (now - g_lastDump < 2.0) return;
     g_lastDump = now;
 
     NSMutableString *out = [NSMutableString string];
-    [out appendFormat:@"== AMapNoBanner dump v3  %@  v%@ ==\n",
+    [out appendFormat:@"== AMapNoBanner dump v5 %@  %@ ==\n",
+         isAuto ? @"AUTO" : @"MANUAL", [NSDate date]];
+    [out appendFormat:@"bundleId=%@  ver=%@\n",
          NSBundle.mainBundle.bundleIdentifier ?: @"?",
          NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] ?: @"?"];
+    [out appendFormat:@"hooks=%d  ringCount=%d  trial=%d  swizzleMiss=%d\n",
+         g_hookCount, g_ringCount, g_trialState, g_swizzleMiss];
 
     for (UIWindow *w in UIApplication.sharedApplication.windows) {
         [out appendFormat:@"-- window %@ --\n", NSStringFromClass(w.class)];
-        DumpTree(w, 0, out);
+        DumpTree(w, 0, 0, out);
     }
 
-    // widget 显隐调用日志(时间序)
+    // widget 显隐调用日志(时间序, t=相对本次 dump 的秒数, 负=多久前)
     [out appendString:@"\n== widget display calls (ring buffer, oldest->newest) ==\n"];
     if (g_ringLock) {
         [g_ringLock lock];
         int start = (g_ringHead - g_ringCount + RING_N) % RING_N;
         for (int k = 0; k < g_ringCount; k++) {
             int idx = (start + k) % RING_N;
-            if (g_ringKind[idx] == 'v') {
-                [out appendFormat:@"VIS  type=%-4ld show=%-2d viewName=%s\n",
-                     (long)g_ringType[idx], (int)g_ringShow[idx], g_ringName[idx]];
-            } else if (g_ringKind[idx] == 'd') {
-                [out appendFormat:@"DISP type=%-4ld shouldShow=%-2d retHidden=%d\n",
-                     (long)g_ringType[idx], (int)g_ringShow[idx], (int)g_ringHidden[idx]];
+            double dt = g_ringTime[idx] - now;
+            switch (g_ringKind[idx]) {
+                case 'v':
+                    [out appendFormat:@"VIS  t=%-7.1f type=%-4ld show=%-2d viewName=%s\n",
+                         dt, (long)g_ringType[idx], (int)g_ringShow[idx], g_ringName[idx]];
+                    break;
+                case 'd':
+                    [out appendFormat:@"DISP t=%-7.1f type=%-4ld shouldShow=%-2d retHidden=%d\n",
+                         dt, (long)g_ringType[idx], (int)g_ringShow[idx], (int)g_ringHidden[idx]];
+                    break;
+                case 'V':
+                    [out appendFormat:@"VC   t=%-7.1f %@\n", dt,
+                         [NSString stringWithUTF8String:g_ringName[idx]] ?: @"?"];
+                    break;
+                case 't':
+                    [out appendFormat:@"TRIAL t=%-6.1f %@ hits>0=%d\n", dt,
+                         g_ringShow[idx] ? @"hide" : @"restore", (int)g_ringHidden[idx]];
+                    break;
             }
         }
         [g_ringLock unlock];
@@ -356,19 +476,27 @@ static void DumpNow(BOOL toClipboard) {
 
     if (toClipboard) UIPasteboard.generalPasteboard.string = out;
 
-    NSString *docPath = [DocsPath() stringByAppendingPathComponent:@"amapnobanner_dump.txt"];
-    NSString *tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"amapnobanner_dump.txt"];
+    // v5: auto 与 manual 分文件, 轮转防覆盖
+    NSString *fname;
+    if (isAuto) {
+        fname = g_autoFlip ? @"amapnobanner_auto1.txt" : @"amapnobanner_auto0.txt";
+        g_autoFlip ^= 1;
+    } else {
+        fname = @"amapnobanner_dump.txt";
+    }
+    NSString *docPath = [DocsPath() stringByAppendingPathComponent:fname];
+    NSString *tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:fname];
     [out writeToFile:docPath atomically:YES encoding:NSUTF8StringEncoding error:NULL];
     [out writeToFile:tmpPath atomically:YES encoding:NSUTF8StringEncoding error:NULL];
-    NSLog(@"[AMapNoBanner] dump %lu chars -> clip=%d docs=%@",
-          (unsigned long)out.length, (int)toClipboard, docPath);
+    NSLog(@"[AMapNoBanner] dump %lu chars auto=%d -> clip=%d docs=%@",
+          (unsigned long)out.length, (int)isAuto, (int)toClipboard, docPath);
 }
 
 #pragma mark - ===== 触发与扫描 =====
 
 static void My_MotionEnded(id self, SEL _cmd, UIEventSubtype motion, UIEvent *event) {
     ((void (*)(id, SEL, UIEventSubtype, UIEvent *))g_origMotion)(self, _cmd, motion, event);
-    if (motion == UIEventSubtypeMotionShake) DumpNow(YES);
+    if (motion == UIEventSubtypeMotionShake) DumpNow(YES, NO);
 }
 
 static void My_SendEvent(id self, SEL _cmd, UIEvent *event) {
@@ -385,9 +513,17 @@ static void My_SendEvent(id self, SEL _cmd, UIEvent *event) {
             g_touchBeganCount = 0;
         }
         g_touchBeganCount += began;
-        if (g_touchBeganCount >= 3) {           // 0.6s 内累计 3 指落下即触发
+        if (g_touchBeganCount >= 3) {           // 0.6s 内累计 3 指落下 = 一次三指
             g_touchBeganCount = 0;
-            DumpNow(YES);
+            CFAbsoluteTime now2 = CFAbsoluteTimeGetCurrent();
+            if (now2 - g_lastTriple < kDoubleTapGap) {
+                // 三指双击 -> 隐藏试验
+                g_lastTriple = 0;
+                TrialToggle();
+            } else {
+                g_lastTriple = now2;
+                DumpNow(YES, NO);
+            }
         }
     }
 }
@@ -404,6 +540,12 @@ static void My_DidMoveToWindow(id self, SEL _cmd) {
             }
         });
     }
+}
+
+// 页面切换记录: 证明 dump/采样发生时处于哪个页面
+static void My_ViewDidAppear(id self, SEL _cmd, BOOL animated) {
+    ((void (*)(id, SEL, BOOL))g_origViewAppear)(self, _cmd, animated);
+    RingPush('V', 0, NO, NO, [NSStringFromClass(self.class) UTF8String]);
 }
 
 static void HidePass(UIView *root) {
@@ -432,7 +574,7 @@ __attribute__((constructor)) static void AMapNoBannerEntry(void) {
     NSString *bid = NSBundle.mainBundle.bundleIdentifier ?: @"";
     BOOL match = [bid containsString:@"autonavi"];
     NSString *boot = [NSString stringWithFormat:
-        @"AMapNoBanner v4 boot\n"
+        @"AMapNoBanner v5 boot\n"
         "  time    = %@\n"
         "  bundleId= %@\n"
         "  match   = %d\n",
@@ -451,8 +593,16 @@ __attribute__((constructor)) static void AMapNoBannerEntry(void) {
                       (IMP)My_SendEvent, &g_origSendEvent);
         SwizzleGlobal([UIView class], @selector(didMoveToWindow),
                       (IMP)My_DidMoveToWindow, &g_origDidMoveWin);
+        SwizzleGlobal([UIViewController class], @selector(viewDidAppear:),
+                      (IMP)My_ViewDidAppear, &g_origViewAppear);
 
         InstallWidgetHooks();
+
+        // hook 类名清单落盘 (hooks=0 时此文件内容为 none, 一眼定位)
+        NSString *hooksPath = [DocsPath() stringByAppendingPathComponent:@"amapnobanner_hooks.txt"];
+        [[NSString stringWithFormat:@"AMapNoBanner v5 hooks=%d\n%@\n",
+              g_hookCount, g_hookNames ?: @"(none)"]
+             writeToFile:hooksPath atomically:YES encoding:NSUTF8StringEncoding error:NULL];
 
         g_scanTimer = [NSTimer timerWithTimeInterval:kScanSeconds
                                               repeats:YES
@@ -468,13 +618,13 @@ __attribute__((constructor)) static void AMapNoBannerEntry(void) {
                                                   repeats:YES
                                                     block:^(NSTimer *tt) {
                 if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive) {
-                    DumpNow(NO);   // 只落盘 Documents, 不碰剪贴板
+                    DumpNow(NO, YES);   // 只落盘 auto0/auto1 轮转, 不碰剪贴板
                 }
             }];
             [NSRunLoop.mainRunLoop addTimer:t2 forMode:NSRunLoopCommonModes];
         }
 
-        NSLog(@"[AMapNoBanner] v4 loaded, probe=%d hooks=%d miss=%d",
+        NSLog(@"[AMapNoBanner] v5 loaded, probe=%d hooks=%d miss=%d",
               (int)kProbeMode, g_hookCount, g_swizzleMiss);
 
         // 启动回执: 3 秒后写剪贴板, 输入框粘贴即验证注入
@@ -484,8 +634,9 @@ __attribute__((constructor)) static void AMapNoBannerEntry(void) {
                 NSString *ver = NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] ?: @"?";
                 UIPasteboard.generalPasteboard.string =
                     [NSString stringWithFormat:
-                        @"[AMapNoBanner v4] 注入成功✓ 高德%@ (%@) | hooks=%d miss=%d\n"
-                        "进导航后: 三指触屏 或 摇一摇 导出诊断数据",
+                        @"[AMapNoBanner v5] 注入成功✓ 高德%@ (%@) | hooks=%d miss=%d\n"
+                        "三指单击=采集  三指双击=隐藏试验  摇一摇=采集\n"
+                        "导航中三指单击后, 剪贴板内容直接发回来",
                         ver, NSBundle.mainBundle.bundleIdentifier ?: @"?",
                         g_hookCount, g_swizzleMiss];
             });
